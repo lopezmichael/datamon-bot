@@ -185,3 +185,34 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     level=logging.INFO,
 )
+
+
+# ---------------------------------------------------------------------------
+# Approved replies (cogs/replies.py). OPTIONAL: no key means the feature is off.
+# ---------------------------------------------------------------------------
+#
+# A bad value here is logged and narrows the feature; it never stops the boot.
+
+# Shared secret a caller sends as `Authorization: Bearer <key>`.
+REPLY_API_KEY: str = os.getenv("REPLY_API_KEY", "").strip()
+
+
+def _reply_text_channels() -> frozenset[int]:
+    """Text channels that accept approved replies, besides the forums."""
+    channels: set[int] = set()
+    for part in os.getenv("DISCORD_REPLY_CHANNELS", "").split(","):
+        part = part.strip()
+        if part.isascii() and part.isdigit():
+            channels.add(int(part))
+        elif part:
+            logging.getLogger(__name__).error(
+                "DISCORD_REPLY_CHANNELS: ignoring %r, not a channel ID", part
+            )
+    return frozenset(channels)
+
+
+REPLY_TEXT_CHANNELS: frozenset[int] = _reply_text_channels()
+
+# Railway injects PORT once the service has a public domain.
+_port = os.getenv("PORT", "").strip()
+REPLY_PORT: int = int(_port) if _port.isascii() and _port.isdigit() else 8080

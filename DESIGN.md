@@ -342,6 +342,7 @@ datamon-bot/
 │   ├── thread_watcher.py   # Post instructions + auto-tag New on forum threads
 │   ├── archiver.py         # Auto-archive stale threads
 │   ├── nudge.py            # Stale thread nudges (3-day threshold)
+│   ├── replies.py          # Optional endpoint for approved replies
 │   └── digest.py           # Weekly scene health digest (Mondays 09:00 UTC)
 ├── db.py                   # asyncpg connection pool, query helpers
 ├── config.py               # Environment variable loading, constants
@@ -363,6 +364,7 @@ See `.env.example` for the full list with comments. Key groups:
 - **Channel IDs** — `DISCORD_CHANNEL_SCENE_REQUESTS`, `DISCORD_CHANNEL_BUG_REPORTS`, `DISCORD_CHANNEL_FEATURE_REQUESTS`
 - **Forum Tag IDs** — Resolve tags (Resolved, Onboarded, Fixed, Shipped), status tags (New, Under Review, Confirmed, Planned, Needs More Info, Needs Admin), terminal tags (Won't Fix, Not Planned, On Hold)
 - **Webhook** — `DISCORD_WEBHOOK_BOT_LOG`
+- **Approved replies** (optional) — `REPLY_API_KEY`, `DISCORD_REPLY_CHANNELS`
 - **Database** — `NEON_HOST`, `NEON_DATABASE`, `NEON_USER`, `NEON_PASSWORD`
 
 ---
@@ -400,7 +402,7 @@ Phase 1–2 first for immediate utility. Phase 3–4 for automation. Phase 5–6
 - **No tournament data modification** — read-only for players/tournaments/results
 - **No rating calculations** — that's app-side only
 - **No webhook sending** — the app handles all webhooks; the bot handles gateway events
-- **No web dashboard** — it's a pure Discord bot, no HTTP server
+- **No web dashboard** — the only HTTP route is the optional `POST /replies` (`cogs/replies.py`)
 - **No Carl-bot replacement** — Carl-bot continues to handle welcome messages and auto-moderation; the bot handles DigiLab-specific features only
 
 ---

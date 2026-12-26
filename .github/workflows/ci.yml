@@ -10,8 +10,8 @@
 #
 #   compile  — syntax only. Catches a broken file instantly, before a slower
 #              step buries the cause in a traceback.
-#   imports  — loads every module the way boot does. FIVE OF THE SEVEN COGS are
-#              imported by no test (archiver, nudge, reactions, role_sync,
+#   imports  — loads every module the way boot does. SEVERAL COGS are
+#              imported by no test (such as archiver, reactions and
 #              thread_watcher), so a module-level NameError in any of them
 #              currently reaches production and shows up as a Railway crash
 #              loop. compileall cannot see it; this can.
