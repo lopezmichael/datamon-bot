@@ -191,3 +191,28 @@ def manual_thread_message(
     if template is None:
         return None
     return template.format(games=_game_hint(game_labels))
+
+
+# ---------------------------------------------------------------------------
+# Approved replies (written by a person, posted by the bot; see cogs/replies.py)
+# ---------------------------------------------------------------------------
+
+# Ends every approved reply. It tells readers who is talking, and it is also how
+# `cogs/nudge.py` tells a real answer from the bot's own automatic posts, so
+# rewording it makes replies already posted under the old wording stop counting
+# as activity.
+TEAM_REPLY_FOOTER = "-# From the DigiLab team"
+
+
+def team_reply(text: str) -> str:
+    """The approved text with the team footer, added once."""
+    body = text.strip().removesuffix(TEAM_REPLY_FOOTER).rstrip()
+    return f"{body}\n\n{TEAM_REPLY_FOOTER}" if body else ""
+
+
+def is_team_reply(content: str) -> bool:
+    """Whether one of the bot's OWN messages is an approved reply.
+
+    Check the author first: anyone can type the footer.
+    """
+    return content.endswith(TEAM_REPLY_FOOTER)
