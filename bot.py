@@ -53,6 +53,7 @@ class DatamonBot(commands.Bot):
             "cogs.thread_watcher",
             "cogs.nudge",
             "cogs.digest",
+            "cogs.replies",
         ]
         for cog in cog_names:
             await self.load_extension(cog)

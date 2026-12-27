@@ -5,10 +5,9 @@
 
 ## Why this is separate from tests/
 
-Five of the seven cogs — archiver, nudge, reactions, role_sync, thread_watcher —
-are imported by no test at all. The suite reaches `cogs.commands` and
-`cogs.digest` only because it pulls two pure functions out of them. Everything
-else is loaded for the first time by `bot.load_extension` at boot, in production.
+Several cogs — archiver, reactions and thread_watcher among them —
+are imported by no test at all, so they are loaded for the first time by
+`bot.load_extension` at boot, in production.
 
 So a NameError at module level, a bad import, a decorator applied to the wrong
 thing — none of it is caught by `tests/run.py`, and none of it is caught by

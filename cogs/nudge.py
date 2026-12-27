@@ -9,13 +9,14 @@ from discord.ext import commands, tasks
 
 import config
 import db
+from messages import is_team_reply
 from utils import TRANSIENT_LOOP_EXCEPTIONS, LoopFailureAlerter, log_to_discord
 
 log = logging.getLogger(__name__)
 
-# Thresholds measured from the last real activity (human reply or webhook
-# starter). Our own bot messages — nudges, instructions, resolve confirmations —
-# do not reset the clock.
+# Thresholds measured from the last real activity (human reply, webhook starter,
+# or an approved team reply the bot posted). Our own automatic messages — nudges,
+# instructions, resolve confirmations — do not reset the clock.
 FIRST_NUDGE_AT = timedelta(days=3)
 SECOND_NUDGE_AT = timedelta(days=21)
 AUTO_ARCHIVE_AT = timedelta(days=30)
@@ -155,8 +156,9 @@ class Nudge(commands.Cog):
         """Decide what to do with a stale-looking thread.
 
         Walks recent history to find the latest "real" activity (anything not
-        posted by this bot — webhook starter, human reply, etc.) and counts
-        our own nudge messages newer than that activity. Returns:
+        posted by this bot — webhook starter, human reply, etc. — plus approved
+        team replies, which this bot posts but a person wrote) and counts our own
+        nudge messages newer than that activity. Returns:
             ("nudge", days)   — send a reminder
             ("archive", days) — close the thread
             None              — skip
@@ -167,7 +169,7 @@ class Nudge(commands.Cog):
 
         try:
             async for msg in thread.history(limit=30):
-                if msg.author.id == me_id:
+                if msg.author.id == me_id and not is_team_reply(msg.content):
                     if msg.content.startswith("\U0001f514"):
                         nudges_after_activity += 1
                     continue

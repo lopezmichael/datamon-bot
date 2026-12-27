@@ -1,0 +1,363 @@
+"""Approved replies: who may post, where, what is refused, and the reminder clock.
+
+No Discord and no DB. The endpoint is exercised over real HTTP on localhost
+against fake channels, so the auth and body handling under test are the ones that
+run in production.
+
+    .venv/bin/python tests/test_replies.py
+
+`config` is stubbed before the import because it fail-fasts on missing env vars
+by design.
+"""
+
+import asyncio
+import logging
+import sys
+import types
+from datetime import timedelta
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+
+class _Config(types.ModuleType):
+    """Any TAG_/CHANNEL_ id nudge.py reads at import, distinct per name."""
+
+    def __getattr__(self, name: str) -> int:
+        if name.startswith(("TAG_", "CHANNEL_")):
+            return hash(name)
+        raise AttributeError(name)
+
+
+KEY = "k" * 40
+FORUM, OTHER_FORUM, API, GENERAL = (10**17 + n for n in range(1, 5))
+THREAD, STRAY_THREAD, QUESTION, QUESTION_2, ME = (10**17 + n for n in range(11, 16))
+
+config = _Config("config")
+sys.modules["config"] = config
+config.GUILD_ID = 1
+config.FORUM_CHANNELS = {FORUM: {}}
+config.REPLY_TEXT_CHANNELS = frozenset({API})
+config.REPLY_API_KEY = KEY
+config.REPLY_PORT = 0
+
+import aiohttp  # noqa: E402
+import discord  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+
+import cogs.nudge as nudge  # noqa: E402
+import cogs.replies as replies  # noqa: E402
+from messages import TEAM_REPLY_FOOTER, is_team_reply, team_reply  # noqa: E402
+
+logging.disable(logging.CRITICAL)
+
+LOGGED: list[str] = []
+
+
+async def _capture(message: str) -> None:
+    LOGGED.append(message)
+
+
+replies.log_to_discord = _capture
+
+
+class _Resp:
+    status, reason = 404, "Not Found"
+
+
+class _Message:
+    def __init__(self, author_id, content, age=timedelta(), answers=None) -> None:
+        self.id = QUESTION
+        self.reference = types.SimpleNamespace(message_id=answers) if answers else None
+        self.author = types.SimpleNamespace(id=author_id)
+        self.content = content
+        self.created_at = discord.utils.utcnow() - age
+        self.jump_url = "https://discord.test/jump"
+
+
+class _Channel:
+    """Shared by the two fakes below, which exist to satisfy the isinstance checks."""
+
+    def setup(self, channel_id: int, history=()) -> "_Channel":
+        self.id, self.name = channel_id, "somewhere"
+        self.messages = list(history)  # newest first, as Discord returns them
+        self.sent: list[tuple[str, dict]] = []
+        self.send_error: Exception | None = None
+        return self
+
+    mention = "<#1>"
+
+    async def history(self, limit: int):
+        for message in self.messages[:limit]:
+            yield message
+
+    async def fetch_message(self, message_id: int):
+        if message_id not in (QUESTION, QUESTION_2):
+            raise discord.NotFound(_Resp(), "gone")
+        message = _Message(99, "how do I get access?")
+        message.id = message_id
+        return message
+
+    async def send(self, content: str, **options):
+        await asyncio.sleep(0.01)  # a real send suspends, which is when a race happens
+        if self.send_error:
+            raise self.send_error
+        self.sent.append((content, options))
+        target = options["reference"]
+        message = _Message(ME, content, answers=target.id if target else None)
+        self.messages.insert(0, message)
+        return message
+
+
+class _Thread(_Channel, discord.Thread):
+    def __init__(self, channel_id=THREAD, parent=FORUM, locked=False, history=()) -> None:
+        self.setup(channel_id, history)
+        self.parent_id, self.locked = parent, locked
+
+
+class _Text(_Channel, discord.TextChannel):
+    def __init__(self, channel_id=API) -> None:
+        self.setup(channel_id)
+
+
+class _Bot:
+    user = types.SimpleNamespace(id=ME)
+
+    def __init__(self, *channels, ready=True, uncached=()) -> None:
+        self.channels = {c.id: c for c in channels}
+        self.uncached = {c.id: c for c in uncached}
+        self.ready = ready
+
+    def is_ready(self) -> bool:
+        return self.ready
+
+    def get_channel(self, channel_id):
+        return self.channels.get(channel_id)
+
+    async def fetch_channel(self, channel_id):
+        if channel_id in self.uncached:
+            return self.uncached[channel_id]
+        raise discord.NotFound(_Resp(), "gone")
+
+
+def _post(bot, *bodies, key=KEY, raw=None, together=False, before_each=None, content_type=None):
+    """POST each body to one server; returns [(status, json)]."""
+    async def go():
+        LOGGED.clear()
+        out = []
+        cog = replies.Replies(bot)
+        async with TestClient(TestServer(cog.build_app())) as client:
+            headers = {"Authorization": f"Bearer {key}"} if key is not None else {}
+            if content_type:
+                headers["Content-Type"] = content_type
+
+            async def one(body):
+                if before_each:
+                    before_each(cog)
+                kwargs = {"data": raw} if raw is not None else {"json": body}
+                resp = await client.post("/replies", headers=headers, **kwargs)
+                return resp.status, await resp.json()
+
+            if together:
+                return await asyncio.gather(*map(one, bodies))
+            for body in bodies or (None,):
+                out.append(await one(body))
+        return out
+    return asyncio.run(go())
+
+
+def _body(channel_id=THREAD, text="We fixed this.", **extra) -> dict:
+    return {"channel_id": str(channel_id), "text": text, **extra}
+
+
+# -- posting ---------------------------------------------------------------
+
+def test_posts_in_a_forum_thread_with_footer_and_no_pings() -> None:
+    thread = _Thread()
+    [(status, data)] = _post(_Bot(thread), _body(text="Hi @everyone, fixed."))
+    assert (status, data["posted"]) == (200, True), data
+    [(content, options)] = thread.sent
+    assert content == f"Hi @everyone, fixed.\n\n{TEAM_REPLY_FOOTER}"
+    assert options["allowed_mentions"].to_dict() == {"parse": []}
+    assert len(LOGGED) == 1 and "https://discord.test/jump" in LOGGED[0]
+
+
+def test_text_channel_reply_answers_a_message_without_pinging() -> None:
+    api = _Text()
+    [(status, _)] = _post(_Bot(api), _body(API, message_id=str(QUESTION)))
+    assert status == 200
+    [(_, options)] = api.sent
+    assert options["reference"].id == QUESTION and options["mention_author"] is False
+
+
+def test_text_channel_needs_a_real_message() -> None:
+    api = _Text()
+    results = _post(_Bot(api), _body(API), _body(API, message_id=str(10**17)))
+    assert [s for s, _ in results] == [400, 404] and not api.sent
+
+
+def test_dry_run_checks_and_posts_nothing() -> None:
+    thread = _Thread()
+    [(status, data)] = _post(_Bot(thread), _body(dry_run=True))
+    assert status == 200 and data["posted"] is False and not thread.sent and not LOGGED
+
+
+# -- refusals --------------------------------------------------------------
+
+def test_wrong_or_missing_key_is_refused() -> None:
+    thread = _Thread()
+    for key in ("wrong", "", None, KEY + "x", KEY[:-1]):
+        [(status, _)] = _post(_Bot(thread), _body(), key=key)
+        assert status == 401, key
+    assert not thread.sent
+    assert not replies.key_matches("Bearer ", "")  # an unset key matches nothing
+
+
+def test_only_listed_places_accept_replies() -> None:
+    stray, general = _Thread(STRAY_THREAD, OTHER_FORUM), _Text(GENERAL)
+    results = _post(
+        _Bot(stray, general),
+        _body(STRAY_THREAD), _body(GENERAL, message_id=str(QUESTION)), _body(10**17),
+    )
+    assert [s for s, _ in results] == [403, 403, 404]
+    assert not (stray.sent or general.sent)
+
+
+def test_an_archived_thread_is_fetched_and_still_checked() -> None:
+    archived, stray = _Thread(), _Thread(STRAY_THREAD, OTHER_FORUM)
+    results = _post(_Bot(uncached=(archived, stray)), _body(), _body(STRAY_THREAD))
+    assert [s for s, _ in results] == [200, 403] and len(archived.sent) == 1
+
+
+def test_locked_thread_is_refused() -> None:
+    thread = _Thread(locked=True)
+    assert _post(_Bot(thread), _body())[0][0] == 409 and not thread.sent
+
+
+def test_same_text_is_not_posted_twice() -> None:
+    thread = _Thread()
+    results = _post(_Bot(thread), _body(), _body())
+    assert [s for s, _ in results] == [200, 409] and len(thread.sent) == 1
+
+
+def test_two_copies_at_once_post_once() -> None:
+    thread = _Thread()
+    results = _post(_Bot(thread), _body(), _body(), together=True)
+    assert sorted(s for s, _ in results) == [200, 409] and len(thread.sent) == 1
+
+
+def test_the_same_answer_can_go_to_two_questions() -> None:
+    api = _Text()
+    first, second = (_body(API, message_id=str(q)) for q in (QUESTION, QUESTION_2))
+    results = _post(_Bot(api), first, second, first)
+    assert [s for s, _ in results] == [200, 200, 409] and len(api.sent) == 2
+
+
+def test_someone_else_posting_the_text_is_not_a_duplicate() -> None:
+    thread = _Thread(history=[_Message(99, team_reply("We fixed this."))])
+    assert _post(_Bot(thread), _body())[0][0] == 200
+
+
+def test_a_failed_send_is_reported_and_logged() -> None:
+    for error in (discord.HTTPException(_Resp(), "no"), aiohttp.ClientOSError(104, "reset"), TimeoutError()):
+        thread = _Thread()
+        thread.send_error = error
+        [(status, data)] = _post(_Bot(thread), _body())
+        assert status == 502 and "before retrying" in data["error"], error
+        assert len(LOGGED) == 1 and "may not have posted" in LOGGED[0]
+
+
+def test_bad_bodies_are_refused() -> None:
+    thread = _Thread()
+    fits = "x" * (2000 - len(TEAM_REPLY_FOOTER) - 2)
+    bad = [
+        [], _body(text="  "), _body(text=None), _body(text=TEAM_REPLY_FOOTER), _body(text=fits + "x"),
+        _body(text="your key is dl_k_abc123"), _body(text="dl_k_-bc123"),
+        _body(text=r"dl\_k\_abc123"), {"channel_id": THREAD, "text": "hi"},
+        _body(message_id="abc"), _body(dry_run="yes"), _body(dryrun=True),
+    ]
+    assert [s for s, _ in _post(_Bot(thread), *bad)] == [400] * len(bad)
+    for raw, content_type in (
+        (b"{nope", None), (b"[" * 15000, None), (b"{}", "application/json; charset=nope"),
+    ):
+        assert _post(_Bot(thread), raw=raw, content_type=content_type)[0][0] == 400
+    assert not thread.sent
+    assert _post(_Bot(thread), _body(text=fits))[0][0] == 200
+
+
+def test_rate_limit_counts_every_request_and_expires() -> None:
+    limit = replies.RATE_LIMIT_REQUESTS
+    bodies = [_body(dry_run=True)] * (limit + 1)
+    assert [s for s, _ in _post(_Bot(_Thread()), *bodies)] == [200] * limit + [429]
+
+    def age(cog) -> None:
+        cog._requests = replies.deque(t - replies.RATE_LIMIT_SECONDS for t in cog._requests)
+
+    assert {s for s, _ in _post(_Bot(_Thread()), *bodies, before_each=age)} == {200}
+
+
+def test_not_ready_is_refused() -> None:
+    assert _post(_Bot(_Thread(), ready=False), _body())[0][0] == 503
+
+
+# -- startup ---------------------------------------------------------------
+
+def test_startup_never_raises_and_stays_off_without_a_good_key() -> None:
+    async def load(key, start=None):
+        LOGGED.clear()
+        cog = replies.Replies(_Bot())
+        if start:
+            cog._start_server = start
+        config.REPLY_API_KEY = key
+        try:
+            await cog.cog_load()
+            return cog._runner is not None, len(LOGGED)
+        finally:
+            config.REPLY_API_KEY = KEY
+            await cog.cog_unload()
+
+    async def broken():
+        raise OSError("port in use")
+
+    assert asyncio.run(load("")) == (False, 0)
+    assert asyncio.run(load("short")) == (False, 1)
+    assert asyncio.run(load(KEY, broken)) == (False, 1)
+    assert asyncio.run(load(KEY)) == (True, 0)
+
+
+# -- the reminder clock ----------------------------------------------------
+
+def _evaluate(*history):
+    thread = _Thread(history=history)
+    return asyncio.run(nudge.Nudge(_Bot())._evaluate(thread, discord.utils.utcnow()))
+
+
+def test_an_approved_reply_restarts_the_reminder_clock() -> None:
+    report = _Message(99, "it broke", timedelta(days=31))
+    bell = _Message(ME, "\U0001f514 **Reminder**", timedelta(days=28))
+    auto = _Message(ME, "\U0001f41b **Bug Report**", timedelta(days=4))
+    answer = _Message(ME, team_reply("We fixed this."), timedelta(days=4))
+
+    assert _evaluate(auto, bell, report) == ("archive", 31)  # automatic posts still don't count
+    assert _evaluate(answer, bell, report) == ("nudge", 4)
+
+
+def test_footer_is_added_once() -> None:
+    once = team_reply("Fixed.")
+    assert team_reply(once) == once and is_team_reply(once)
+
+
+if __name__ == "__main__":
+    failures = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        try:
+            fn()
+        except AssertionError as exc:
+            failures += 1
+            print(f"FAIL {name}: {exc}")
+        else:
+            print(f"ok   {name}")
+    sys.exit(1 if failures else 0)
