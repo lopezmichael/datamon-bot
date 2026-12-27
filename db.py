@@ -534,6 +534,16 @@ async def get_request_by_thread(pool: asyncpg.Pool, thread_id: str) -> asyncpg.R
     )
 
 
+async def get_filer_discord_id(pool: asyncpg.Pool, thread_id: str) -> int | None:
+    """The linked Discord ID of whoever filed the request behind a thread, or None.
+
+    A database function, because the bot may not read the table the ID lives in.
+    None covers an unlinked thread, a signed-out filer and no linked Discord.
+    """
+    row = await _fetchrow(pool, "SELECT request_filer_discord_id($1) AS discord_id", thread_id)
+    return int(row["discord_id"]) if row["discord_id"] else None
+
+
 async def resolve_request(pool: asyncpg.Pool, thread_id: str, resolved_by: str) -> bool:
     """Mark a request as resolved. Returns True if a row was updated.
 

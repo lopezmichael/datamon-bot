@@ -297,6 +297,52 @@ def _tags(thread) -> list[int]:
     return [t.id for t in thread.saved_tags]
 
 
+def _filer(discord_id, error=None) -> None:
+    async def lookup(pool, thread_id):
+        assert thread_id == str(THREAD)
+        if error:
+            raise error
+        return discord_id
+    db.get_filer_discord_id = lookup
+
+
+def _form_thread() -> _Thread:
+    thread = _Thread()
+    thread.starter.webhook_id = 5
+    return thread
+
+
+def test_a_form_post_mentions_the_person_who_filed_it() -> None:
+    _filer(POSTER)
+    thread = _form_thread()
+    [(_, dry)] = _post(_Bot(thread), _body(notify=True, dry_run=True))
+    results = _post(_Bot(thread), _body(notify=True), _body(notify=True), _body())
+    assert [s for s, _ in results] == [200, 409, 409]  # the mention does not hide a repeat
+    [(content, options)] = thread.sent
+    assert content == dry["content"] == f"<@{POSTER}> {team_reply('We fixed this.')}"
+    assert options["allowed_mentions"].to_dict() == {"parse": [], "users": [POSTER]}
+    assert "The Poster" in dry["would_notify"]
+
+
+def test_a_form_post_without_notify_mentions_nobody() -> None:
+    thread = _form_thread()
+    assert _post(_Bot(thread), _body())[0][0] == 200
+    assert thread.sent[0][0] == team_reply("We fixed this.")
+    assert thread.sent[0][1]["allowed_mentions"].to_dict() == {"parse": []}
+
+
+def test_a_form_mention_that_cannot_work_posts_nothing() -> None:
+    thread = _form_thread()
+    _filer(POSTER)
+    fits_alone = "x" * (2000 - len(TEAM_REPLY_FOOTER) - 2)
+    assert _post(_Bot(thread), _body(text=fits_alone, notify=True))[0][0] == 400
+    _filer(None, error=replies.asyncpg.InsufficientPrivilegeError("no"))
+    assert _post(_Bot(thread), _body(notify=True))[0][0] == 503
+    _filer(MICHAEL)  # linked, but not in the server
+    assert _post(_Bot(thread), _body(notify=True))[0][0] == 409
+    assert not thread.sent
+
+
 def test_a_thread_reply_answers_the_first_post_and_pings_only_when_asked() -> None:
     quiet, loud = _Thread(), _Thread()
     assert _post(_Bot(quiet), _body())[0][0] == 200
@@ -305,7 +351,9 @@ def test_a_thread_reply_answers_the_first_post_and_pings_only_when_asked() -> No
     for thread, pings in ((quiet, False), (loud, True)):
         [(_, options)] = thread.sent
         assert options["reference"].id == THREAD and options["mention_author"] is pings
-        assert options["allowed_mentions"].to_dict() == {"parse": []}
+        assert options["allowed_mentions"].to_dict() == (
+            {"parse": [], "users": [POSTER]} if pings else {"parse": []}
+        )
 
 
 def test_a_deleted_first_post_still_takes_a_quiet_reply() -> None:
@@ -317,8 +365,8 @@ def test_a_deleted_first_post_still_takes_a_quiet_reply() -> None:
 
 
 def test_nobody_reachable_means_no_post() -> None:
-    form, bot_post, gone = _Thread(), _Thread(), _Thread()
-    form.starter.webhook_id = 5
+    _filer(None)
+    form, bot_post, gone = _form_thread(), _Thread(), _Thread()
     bot_post.starter.author.bot = True
     gone.people.clear()
     for thread in (form, bot_post, gone):
@@ -615,6 +663,12 @@ def test_the_same_answer_can_go_to_two_questions() -> None:
     first, second = (_body(API, message_id=str(q)) for q in (QUESTION, QUESTION_2))
     results = _post(_Bot(api), first, second, first)
     assert [s for s, _ in results] == [200, 200, 409] and len(api.sent) == 2
+
+
+def test_text_that_opens_with_a_mention_is_not_posted_twice() -> None:
+    thread = _Thread()
+    results = _post(_Bot(thread), *[_body(text="<@123> we fixed this")] * 2)
+    assert [s for s, _ in results] == [200, 409]
 
 
 def test_someone_else_posting_the_text_is_not_a_duplicate() -> None:

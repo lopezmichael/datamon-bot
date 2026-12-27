@@ -3,8 +3,8 @@
 The bot cannot check that approval. Whoever holds REPLY_API_KEY is trusted to
 have it, so everything here limits what the key can do: two actions, a short list
 of places for each, a rate limit, and a line in #bot-log for every post. Nothing in
-the text pings anyone; a reply can notify one person, the author of the message it
-answers.
+the text pings anyone; a reply can notify one person, whoever wrote the message it
+answers or filed it on the site's form.
 
     POST /replies                                  answer someone
     Authorization: Bearer <REPLY_API_KEY>
@@ -29,7 +29,8 @@ changes nothing, and says who would be notified and what would be closed.
 `close` does what an admin's ✅ on the first post does, after the reply is up: the
 completion tag, the linked request, the confirmation. If the same reply is already
 there, it is not posted again and the thread is only closed. A post from the site's
-form belongs to a webhook, so `notify` has nobody to reach on it and is refused.
+form belongs to a webhook, so `notify` opens the reply with a mention of the person
+whose linked Discord account filed it, and is refused if there is none.
 """
 
 import asyncio
@@ -38,6 +39,7 @@ import logging
 import re
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import NamedTuple
 
@@ -76,6 +78,8 @@ _SNOWFLAKE = re.compile(r"[1-9][0-9]{14,19}")
 # answer must never carry one. Backslashes are dropped before matching, because
 # Discord renders `dl\_k\_` as the real thing.
 _API_KEY = re.compile(r"dl_k_[\w-]", re.IGNORECASE)
+# What `notify` puts in front of an answer to the site's form.
+_FORM_MENTION = re.compile(r"^<@[0-9]+> ")
 
 
 class Refused(Exception):
@@ -163,6 +167,18 @@ def parse_request(body: object, new_post: bool) -> Approved:
 
 def _is_text_channel(channel, allowed: frozenset[int]) -> bool:
     return isinstance(channel, discord.TextChannel) and channel.id in allowed
+
+
+@contextmanager
+def _database_errors():
+    """Turn a failed lookup into a refusal. Only for reads made before anything is posted."""
+    try:
+        yield
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as exc:
+        log.exception("Database lookup failed for an approved reply")
+        raise Refused(
+            503, f"Nothing was posted or closed, the database failed: {type(exc).__name__}"
+        ) from None
 
 
 def _describe_close(thread: discord.Thread, request) -> dict:
@@ -311,7 +327,13 @@ class Replies(commands.Cog):
 
         person = None
         if wanted.notify and not already:
-            person = await self._person_to_notify(channel.guild, target)
+            person = await self._person_to_notify(channel, target)
+            if target.webhook_id:
+                # A reply to a webhook reaches nobody, so the mention has to do it.
+                content = f"{person.mention} {wanted.content}"
+                if len(content) > MAX_MESSAGE_CHARS:
+                    raise Refused(400, "Text is too long with the mention in front.")
+                wanted = wanted._replace(content=content)
         request = None
         if wanted.approved_by:
             request = await self._check_close(channel, wanted.approved_by)
@@ -333,34 +355,33 @@ class Replies(commands.Cog):
             result |= {"closed": problem is None, "close_problem": problem}
         return result
 
-    async def _person_to_notify(self, guild, target: discord.Message | None) -> discord.Member:
-        """The author of the message being answered, if a reply can reach them."""
+    async def _person_to_notify(self, channel, target: discord.Message | None) -> discord.Member:
+        """Who wrote or filed the message being answered, if a reply can reach them."""
         if target is None:
             raise Refused(409, "The first post was deleted, so there is nobody to notify.")
-        if target.webhook_id or target.author.bot:
-            raise Refused(
-                409,
-                "That message was posted by a form or a bot, so a reply notifies nobody. Answer a "
-                "message the person wrote, or send it without notify.",
-            )
-        member = guild.get_member(target.author.id)
+        person_id = target.author.id
+        if target.webhook_id and target.id == channel.id:
+            with _database_errors():
+                person_id = await db.get_filer_discord_id(self.bot.pool, str(channel.id))
+            if person_id is None:
+                raise Refused(
+                    409, "Nobody with a linked Discord account filed that. Send it without notify."
+                )
+        elif target.webhook_id or target.author.bot:
+            raise Refused(409, "A bot posted that message. Send it without notify.")
+        member = channel.guild.get_member(person_id)
         if member is None:
             try:
-                member = await guild.fetch_member(target.author.id)
+                member = await channel.guild.fetch_member(person_id)
             except discord.NotFound:
                 raise Refused(409, "That person has left the server. Send it without notify.") from None
         return member
 
     async def _check_close(self, thread: discord.Thread, approved_by: int) -> asyncpg.Record | None:
         """The thread's linked request, None if it has none, or Refused."""
-        try:
+        with _database_errors():
             approvers = await db.get_super_admin_discord_ids(self.bot.pool)
             request = await db.get_request_by_thread(self.bot.pool, str(thread.id))
-        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as exc:
-            log.exception("Database lookup failed for an approved close")
-            raise Refused(
-                503, f"Nothing was posted or closed, the database failed: {type(exc).__name__}"
-            ) from None
         if str(approved_by) not in approvers:
             raise Refused(403, "approved_by is not a super admin.")
 
@@ -439,7 +460,9 @@ class Replies(commands.Cog):
             raise Refused(403, "The bot cannot read that channel's history.")
 
         async for message in channel.history(limit=DUPLICATE_LOOKBACK):
-            if message.author.id != self.bot.user.id or message.content != content:
+            if message.author.id != self.bot.user.id:
+                continue
+            if content not in (message.content, _FORM_MENTION.sub("", message.content)):
                 continue
             # The same answer to a different question is fine.
             answered = message.reference.message_id if message.reference else None
@@ -463,9 +486,14 @@ class Replies(commands.Cog):
             sent = await channel.send(
                 wanted.content,
                 reference=target,
-                # The one ping there is: the author of the message being answered.
+                # The one person who may be pinged, whatever else the text mentions.
                 mention_author=person is not None,
-                allowed_mentions=discord.AllowedMentions.none(),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False,
+                    roles=False,
+                    replied_user=False,  # mention_author decides
+                    users=[person] if person else False,
+                ),
             )
         except DISCORD_ERRORS as exc:
             # The connection can drop after Discord took the message.
