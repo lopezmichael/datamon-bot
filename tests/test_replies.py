@@ -33,11 +33,15 @@ class _Config(types.ModuleType):
 KEY = "k" * 40
 FORUM, OTHER_FORUM, API, GENERAL, CHAT = (10**17 + n for n in range(1, 6))
 THREAD, STRAY_THREAD, QUESTION, QUESTION_2, ME = (10**17 + n for n in range(11, 16))
+POSTER, MICHAEL = (10**17 + n for n in range(21, 23))
+NEW, FIXED, WONT_FIX = 1, 2, 3
 
 config = _Config("config")
 sys.modules["config"] = config
 config.GUILD_ID = 1
-config.FORUM_CHANNELS = {FORUM: {}}
+config.FORUM_CHANNELS = {
+    FORUM: {"resolve_tag": FIXED, "reject_tag": WONT_FIX, "initial_tags": [NEW], "label": "Fixed"}
+}
 config.REPLY_TEXT_CHANNELS = frozenset({API})
 config.POST_CHANNELS = frozenset({CHAT})
 config.REPLY_API_KEY = KEY
@@ -48,7 +52,10 @@ import discord  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
 import cogs.nudge as nudge  # noqa: E402
+import cogs.reactions as reactions  # noqa: E402
 import cogs.replies as replies  # noqa: E402
+import db  # noqa: E402
+import resolve  # noqa: E402
 from messages import TEAM_REPLY_FOOTER, is_team_reply, team_reply  # noqa: E402
 
 logging.disable(logging.CRITICAL)
@@ -60,7 +67,7 @@ async def _capture(message: str) -> None:
     LOGGED.append(message)
 
 
-replies.log_to_discord = _capture
+replies.log_to_discord = resolve.log_to_discord = _capture
 
 
 class _Resp:
@@ -71,7 +78,9 @@ class _Message:
     def __init__(self, author_id, content, age=timedelta(), answers=None) -> None:
         self.id = QUESTION
         self.reference = types.SimpleNamespace(message_id=answers) if answers else None
-        self.author = types.SimpleNamespace(id=author_id)
+        self.author = types.SimpleNamespace(id=author_id, bot=False)
+        self.webhook_id = None
+        self.is_system = lambda: False
         self.content = content
         self.created_at = discord.utils.utcnow() - age
         self.jump_url = "https://discord.test/jump"
@@ -87,7 +96,17 @@ class _Channel:
         self.send_error: Exception | None = None
         self.guild = types.SimpleNamespace(me=object())
         self.can_read = True
+        self.starter = _Message(POSTER, "it broke")
+        self.starter.id = channel_id
+        self.reactions: list[tuple[int, str]] = []
         return self
+
+    def get_partial_message(self, message_id: int):
+        async def add_reaction(emoji: str) -> None:
+            if not self.starter:
+                raise discord.NotFound(_Resp(), "gone")
+            self.reactions.append((message_id, emoji))
+        return types.SimpleNamespace(add_reaction=add_reaction)
 
     mention = "<#1>"
 
@@ -101,6 +120,8 @@ class _Channel:
                 yield message
 
     async def fetch_message(self, message_id: int):
+        if self.starter and message_id == self.starter.id:
+            return self.starter
         if message_id not in (QUESTION, QUESTION_2):
             raise discord.NotFound(_Resp(), "gone")
         message = _Message(99, "how do I get access?")
@@ -112,16 +133,43 @@ class _Channel:
         if self.send_error:
             raise self.send_error
         self.sent.append((content, options))
-        target = options["reference"]
+        target = options.get("reference")
         message = _Message(ME, content, answers=target.id if target else None)
         self.messages.insert(0, message)
         return message
 
 
+class _Forum(discord.ForumChannel):
+    id = FORUM
+    available_tags = [types.SimpleNamespace(id=t) for t in (NEW, FIXED, WONT_FIX)]
+
+    def __init__(self) -> None:
+        pass
+
+
 class _Thread(_Channel, discord.Thread):
-    def __init__(self, channel_id=THREAD, parent=FORUM, locked=False, history=()) -> None:
+    applied_tags = ()  # a property on the real one
+
+    def __init__(self, channel_id=THREAD, parent=FORUM, locked=False, history=(), tags=(NEW,)) -> None:
         self.setup(channel_id, history)
-        self.parent_id, self.locked = parent, locked
+        self.parent_id, self.locked, self.archived = parent, locked, False
+        self.applied_tags = [t for t in _Forum.available_tags if t.id in tags]
+        self.saved_tags = self.applied_tags
+        self.guild.get_channel = lambda _: _Forum()
+        self.people = {POSTER: types.SimpleNamespace(
+            id=POSTER, name="poster", display_name="The Poster", mention=f"<@{POSTER}>")}
+        self.guild.get_member = self.people.get
+
+        async def fetch_member(_):
+            raise discord.NotFound(_Resp(), "gone")
+        self.guild.fetch_member = fetch_member
+
+    async def edit(self, applied_tags=None, archived=None):
+        if applied_tags is not None:
+            # Like the real one: this object keeps its old tags until the gateway updates it.
+            self.saved_tags = applied_tags
+        if archived is not None:
+            self.archived = archived
 
 
 class _Text(_Channel, discord.TextChannel):
@@ -131,6 +179,8 @@ class _Text(_Channel, discord.TextChannel):
 
 class _Bot:
     user = types.SimpleNamespace(id=ME)
+    pool = None
+    games = types.SimpleNamespace(label=lambda game_id, default=None: "A Game")
 
     def __init__(self, *channels, ready=True, uncached=()) -> None:
         self.channels = {c.id: c for c in channels}
@@ -213,6 +263,218 @@ def test_dry_run_checks_and_posts_nothing() -> None:
     assert status == 200 and data["posted"] is False and not thread.sent and not LOGGED
 
 
+# -- notifying and closing --------------------------------------------------
+
+def _database(request=None, resolves=True) -> list[tuple]:
+    """Point the DB helpers at one request row; returns the writes they are asked for."""
+    writes: list[tuple] = []
+
+    async def approvers(pool):
+        return [str(MICHAEL)]
+
+    async def by_thread(pool, thread_id):
+        return request
+
+    async def resolve_request(pool, thread_id, resolved_by):
+        writes.append((thread_id, resolved_by))
+        return resolves
+
+    db.get_super_admin_discord_ids = approvers
+    db.get_request_by_thread = by_thread
+    db.resolve_request = resolve_request
+    return writes
+
+
+def _request(status="pending") -> dict:
+    return {"id": 77, "status": status, "scene_id": None, "game_id": "a"}
+
+
+def _closing(**extra) -> dict:
+    return _body(close=True, approved_by=str(MICHAEL), **extra)
+
+
+def _tags(thread) -> list[int]:
+    return [t.id for t in thread.saved_tags]
+
+
+def test_a_thread_reply_answers_the_first_post_and_pings_only_when_asked() -> None:
+    quiet, loud = _Thread(), _Thread()
+    assert _post(_Bot(quiet), _body())[0][0] == 200
+    assert _post(_Bot(loud), _body(text="Hi @everyone <@1>", notify=True))[0][0] == 200
+    assert "notifying" in LOGGED[0] and f"<@{POSTER}>" in LOGGED[0]
+    for thread, pings in ((quiet, False), (loud, True)):
+        [(_, options)] = thread.sent
+        assert options["reference"].id == THREAD and options["mention_author"] is pings
+        assert options["allowed_mentions"].to_dict() == {"parse": []}
+
+
+def test_a_deleted_first_post_still_takes_a_quiet_reply() -> None:
+    thread = _Thread()
+    thread.starter = None
+    results = _post(_Bot(thread), _body(notify=True), _body())
+    assert [s for s, _ in results] == [409, 200]
+    assert thread.sent[0][1]["reference"] is None
+
+
+def test_nobody_reachable_means_no_post() -> None:
+    form, bot_post, gone = _Thread(), _Thread(), _Thread()
+    form.starter.webhook_id = 5
+    bot_post.starter.author.bot = True
+    gone.people.clear()
+    for thread in (form, bot_post, gone):
+        assert _post(_Bot(thread), _body(notify=True))[0][0] == 409 and not thread.sent
+
+
+def test_a_dry_run_names_who_and_what_and_changes_nothing() -> None:
+    writes, thread = _database(_request()), _Thread()
+    [(status, data)] = _post(_Bot(thread), _closing(notify=True, dry_run=True))
+    assert status == 200 and data["would_notify"] == f"The Poster (@poster, {POSTER})", data
+    assert data["would_close"]["request"] == 77 and data["would_close"]["tag"] == "Fixed"
+    assert not (thread.sent or writes or thread.reactions or LOGGED) and _tags(thread) == [NEW]
+
+    _database(None)
+    [(_, data)] = _post(_Bot(thread), _closing(dry_run=True))
+    assert data["would_close"]["request"] is None and "stays open" in data["would_close"]["note"]
+    [(_, data)] = _post(_Bot(thread), _body(dry_run=True))
+    assert data["would_notify"] is None and data["would_close"] is None
+
+
+def test_close_replies_then_resolves_tags_and_reacts() -> None:
+    writes, thread = _database(_request()), _Thread()
+    [(status, data)] = _post(_Bot(thread), _closing())
+    assert status == 200 and data["posted"] and data["closed"] and data["close_problem"] is None, data
+    assert writes == [(str(THREAD), str(MICHAEL))]
+    assert _tags(thread) == [FIXED] and thread.reactions == [(THREAD, "\u2705")]
+    assert [c for c, _ in thread.sent][1] == "\u2705 **Fixed** \u2014 A Game by the DigiLab team"
+    assert "Request #77" in LOGGED[1] and f"approved by <@{MICHAEL}>" in LOGGED[1]
+
+
+def test_close_without_a_linked_request_only_touches_the_thread() -> None:
+    writes, thread = _database(None), _Thread()
+    assert _post(_Bot(thread), _closing())[0][1]["closed"] is True
+    assert not writes and _tags(thread) == [FIXED]
+
+
+def test_a_finished_request_or_thread_is_never_closed_again() -> None:
+    for status in db.TERMINAL_STATUSES:
+        writes, thread = _database(_request(status)), _Thread()
+        assert _post(_Bot(thread), _closing())[0][0] == 409 and not (writes or thread.sent)
+    _database(None)
+    for tag in (FIXED, WONT_FIX):
+        thread = _Thread(tags=(tag,))
+        assert _post(_Bot(thread), _closing())[0][0] == 409 and not thread.sent
+    _database(_request())  # the site never heard about the Won't Fix
+    thread = _Thread(tags=(WONT_FIX,))
+    assert _post(_Bot(thread), _closing())[0][0] == 409 and not thread.sent
+    assert _post(_Bot(_Thread(tags=(FIXED,))), _closing())[0][1]["closed"] is True
+
+
+def test_a_missing_check_mark_does_not_fail_the_close() -> None:
+    _database(_request())
+    thread = _Thread()
+    thread.starter = None
+    [(_, data)] = _post(_Bot(thread), _closing())
+    assert data["closed"] is True and data["close_problem"] is None and _tags(thread) == [FIXED]
+
+
+def test_the_same_words_to_another_message_are_not_a_repeat() -> None:
+    words = team_reply("We fixed this.")
+    assert _post(_Bot(_Thread(history=[_Message(ME, words, answers=QUESTION)])), _body())[0][0] == 200
+    assert _post(_Bot(_Thread(history=[_Message(ME, words, answers=THREAD)])), _body())[0][0] == 409
+
+
+def test_a_system_message_is_refused_before_posting() -> None:
+    thread = _Thread()
+    thread.starter.is_system = lambda: True
+    assert _post(_Bot(thread), _body())[0][0] == 409 and not thread.sent
+
+
+def test_close_needs_a_super_admin_and_a_forum_thread() -> None:
+    _database(_request())
+    thread, api = _Thread(), _Text()
+    results = _post(
+        _Bot(thread, api),
+        _body(close=True), _body(approved_by=str(MICHAEL)), _body(close="yes", approved_by=str(MICHAEL)),
+        _body(close=True, approved_by="0" * 17),
+        _body(close=True, approved_by=str(POSTER)),
+        _closing(channel_id=API, message_id=str(QUESTION)),
+    )
+    assert [s for s, _ in results] == [400, 400, 400, 400, 403, 400]
+    assert not (thread.sent or api.sent)
+
+
+def test_an_answer_already_posted_can_still_be_closed() -> None:
+    writes = _database(_request())
+    thread = _Thread(history=[_Message(ME, team_reply("We fixed this."))])
+    thread.archived = True
+    thread.people.clear()  # nobody is notified again, so it does not matter who is left
+    [(status, data)] = _post(_Bot(thread), _closing(notify=True))
+    assert status == 200 and data["posted"] is False and data["closed"] is True, data
+    assert len(thread.sent) == 1 and "by the DigiLab team" in thread.sent[0][0]
+    assert writes and not thread.archived
+
+
+def test_a_failed_close_is_reported_with_the_reply_still_posted() -> None:
+    _database(_request(), resolves=False)  # finished by someone else in between
+    thread = _Thread()
+    [(status, data)] = _post(_Bot(thread), _closing())
+    assert status == 200 and data["posted"] and data["closed"] is False
+    assert _tags(thread) == [NEW] and not thread.reactions and "Approved close" in LOGGED[-1]
+
+    async def broken(*_):
+        raise RuntimeError("boom")
+
+    db.resolve_request = broken
+    [(status, data)] = _post(_Bot(_Thread()), _closing())
+    assert status == 200 and data["posted"] and "boom" in data["close_problem"]
+
+    _database(_request())
+    thread = _Thread()
+    thread.guild.get_channel = lambda _: None  # the forum is not cached, so no tags
+    assert "tag" in _post(_Bot(thread), _closing())[0][1]["close_problem"]
+
+
+def test_a_persons_check_mark_still_closes_and_names_them() -> None:
+    async def react(request, tags=(NEW,)):
+        LOGGED.clear()
+        thread = _Thread(tags=tags)
+        member = types.SimpleNamespace(id=POSTER, mention=f"<@{POSTER}>", roles=[types.SimpleNamespace(id=9)])
+        thread.guild.get_member = lambda _: member
+        cog = reactions.Reactions(_Bot())
+        handler = cog._resolve_app_thread if request else cog._resolve_manual_thread
+        args = [request] if request else []
+        payload = types.SimpleNamespace(user_id=POSTER)
+        await handler(thread, config.FORUM_CHANNELS[FORUM], *args, thread.guild, payload)
+        return thread
+
+    async def access(pool, user_id, game_id):
+        return types.SimpleNamespace(covers=lambda scene_id: True)
+
+    db.get_admin_access_for_user = access
+    config.DIGILAB_ROLE_IDS = {9}
+    for request in (_request(), None):
+        writes = _database(request)
+        thread = asyncio.run(react(request))
+        assert writes == ([(str(THREAD), str(POSTER))] if request else [])
+        assert _tags(thread) == [FIXED] and len(LOGGED) == 1
+        assert thread.sent[0][0].endswith(f"by <@{POSTER}>")
+
+    writes = _database(_request("rejected"))
+    assert not asyncio.run(react(_request("rejected"))).sent and not writes
+    assert not asyncio.run(react(None, tags=(FIXED,))).sent
+
+
+def test_a_database_failure_posts_nothing() -> None:
+    _database(_request())
+
+    async def down(*_):
+        raise TimeoutError()
+
+    db.get_request_by_thread = down
+    thread = _Thread()
+    assert _post(_Bot(thread), _closing())[0][0] == 503 and not thread.sent
+
+
 # -- new posts -------------------------------------------------------------
 
 def test_a_new_post_goes_out_with_footer_and_no_pings() -> None:
@@ -237,6 +499,8 @@ def test_replies_and_posts_have_separate_channel_lists() -> None:
 
 def test_a_new_post_cannot_name_a_message() -> None:
     chat = _Text(CHAT)
+    for extra in ({"notify": True}, {"close": True, "approved_by": str(MICHAEL)}):
+        assert _post(_Bot(chat), _body(CHAT, **extra), route="/posts")[0][0] == 400
     [(status, _)] = _post(_Bot(chat), _body(CHAT, message_id=str(QUESTION)), route="/posts")
     assert status == 400 and not chat.sent
 

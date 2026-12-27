@@ -27,6 +27,7 @@ bot.py              # Entry point, DatamonBot subclass, lifecycle
 config.py           # Env vars, ROLE_MAP, FORUM_CHANNELS
 db.py               # asyncpg pool, all query helpers, dead-connection retry
 utils.py            # Webhook logging, LoopFailureAlerter, LoopWatchdog, thread tag helpers
+resolve.py          # Closing a thread: shared by ✅ and approved closes
 messages.py         # Message templates for forum thread responses (game-aware)
 games.py            # Shared game cache on the bot: which games are live, what to call them
 cogs/
@@ -85,9 +86,17 @@ cogs/
   `POST /replies` and `POST /posts` with a bearer key, off without `REPLY_API_KEY`. The bot
   cannot verify that a person approved the text, so the key's reach stays narrow: replies in the
   forums plus `DISCORD_REPLY_CHANNELS`, new posts only in `DISCORD_POST_CHANNELS` (one per
-  channel per 24 hours), no mentions, no DigiLab API keys in the text, a rate limit, a #bot-log
+  channel per 24 hours), no mentions or DigiLab API keys in the text, a rate limit, a #bot-log
   line per post. Nothing in that cog may raise out of `cog_load`, which would stop the whole bot
   from booting
+- A reply's only possible ping is `notify`: the author of the message it answers, through
+  `mention_author`. Never add a user ID to the request or to `allowed_mentions`. Posts from the
+  site's form belong to a webhook, so they notify nobody; the bot cannot see the requester in the
+  embed (it lacks the message content intent) and has no grant on a linked Discord ID
+- **The bot's own ✅ closes nothing** (`reactions.py` ignores it). An approved close runs
+  `resolve.resolve_thread`, the same steps as a person's ✅; change closing there, not in a cog.
+  `approved_by` must be a super admin, and a request in `TERMINAL_STATUSES` is refused before
+  anything is posted
 - `messages.TEAM_REPLY_FOOTER` is load-bearing: nudge.py reads it to count an approved reply as
   activity while still ignoring the bot's automatic posts
 - Logging goes to stdout via Python `logging` module; Railway captures stdout (short retention, ~1 week). Anything you'd need for a postmortem has to reach `#bot-log`, not just stdout

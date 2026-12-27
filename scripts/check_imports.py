@@ -46,7 +46,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 # Top-level modules, then every cog discovered on disk — discovered rather than
 # listed so a new cog is covered the moment it exists.
-TOP_LEVEL = ["config", "db", "games", "messages", "utils", "bot"]
+TOP_LEVEL = ["config", "db", "games", "messages", "utils", "resolve", "bot"]
 
 
 def _cog_modules() -> list[str]:

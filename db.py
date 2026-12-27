@@ -552,7 +552,7 @@ async def resolve_request(pool: asyncpg.Pool, thread_id: str, resolved_by: str) 
 
     There is one case the retry cannot resolve honestly: if the UPDATE commits
     and the connection then dies before we see the command tag, the retry matches
-    nothing and this returns False, so `cogs/reactions.py` skips the tag and the
+    nothing and this returns False, so `resolve.resolve_thread` skips the tag and the
     confirmation message. Don't try to detect that by re-reading the row —
     "already resolved by this same user" is not distinguishable from a concurrent
     resolve, and treating it as success posts a duplicate ✅ into the thread and

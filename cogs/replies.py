@@ -2,24 +2,34 @@
 
 The bot cannot check that approval. Whoever holds REPLY_API_KEY is trusted to
 have it, so everything here limits what the key can do: two actions, a short list
-of places for each, no pings, a rate limit, and a line in #bot-log for every post.
+of places for each, a rate limit, and a line in #bot-log for every post. Nothing in
+the text pings anyone; a reply can notify one person, the author of the message it
+answers.
 
     POST /replies                                  answer someone
     Authorization: Bearer <REPLY_API_KEY>
     {"channel_id": "<forum thread or text channel>",
      "message_id": "<message to answer>",
      "text": "...",
+     "notify": false,
+     "close": false,
+     "approved_by": "<Discord ID of the super admin who approved the close>",
      "dry_run": false}
 
     POST /posts                                    start a new message
     {"channel_id": "<text channel>", "text": "...", "dry_run": false}
 
-`message_id` is optional in a forum thread and required in a text channel. New
-posts have their own route, so a reply that lost its `message_id` is refused
-rather than turned into an announcement. Each route has its own channel list, and
+`message_id` is required in a text channel. In a forum thread it defaults to the
+first post. New posts have their own route, so a reply that lost its `message_id`
+is refused rather than turned into an announcement. Each route has its own channel list, and
 a channel takes one new post per 24 hours. IDs are strings, because a snowflake
-does not survive a JSON number in every client. `dry_run` runs every check and
-posts nothing.
+does not survive a JSON number in every client. `dry_run` runs every check,
+changes nothing, and says who would be notified and what would be closed.
+
+`close` does what an admin's ✅ on the first post does, after the reply is up: the
+completion tag, the linked request, the confirmation. If the same reply is already
+there, it is not posted again and the thread is only closed. A post from the site's
+form belongs to a webhook, so `notify` has nobody to reach on it and is refused.
 """
 
 import asyncio
@@ -29,14 +39,18 @@ import re
 import time
 from collections import deque
 from datetime import timedelta
+from typing import NamedTuple
 
 import aiohttp
+import asyncpg
 import discord
 from aiohttp import web
 from discord.ext import commands
 
 import config
+import db
 from messages import is_team_reply, team_reply
+from resolve import resolve_thread
 from utils import describe_exception, log_to_discord
 
 log = logging.getLogger(__name__)
@@ -57,7 +71,7 @@ RATE_LIMIT_SECONDS = 600
 # unwrapped, and TimeoutError is an OSError.
 DISCORD_ERRORS = (discord.DiscordException, aiohttp.ClientError, OSError)
 
-_SNOWFLAKE = re.compile(r"[0-9]{15,20}")
+_SNOWFLAKE = re.compile(r"[1-9][0-9]{14,19}")
 # DigiLab API keys start `dl_k_`. People ask for them in public channels, and an
 # answer must never carry one. Backslashes are dropped before matching, because
 # Discord renders `dl\_k\_` as the real thing.
@@ -81,28 +95,50 @@ def key_matches(header: str | None, key: str) -> bool:
     return hmac.compare_digest(given.strip().encode("utf-8", "surrogateescape"), key.encode())
 
 
-def parse_request(body: object, new_post: bool) -> tuple[int, int | None, str, bool]:
-    """(channel_id, message_id, finished text, dry_run), or Refused."""
+class Approved(NamedTuple):
+    channel_id: int
+    content: str  # the approved text with its footer
+    dry_run: bool
+    message_id: int | None
+    notify: bool
+    approved_by: int | None  # set exactly when the thread is to be closed
+
+
+def _snowflake(body: dict, field: str) -> int | None:
+    value = body.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _SNOWFLAKE.fullmatch(value):
+        raise Refused(400, f"{field} must be a Discord ID, as a string.")
+    return int(value)
+
+
+def _flag(body: dict, field: str) -> bool:
+    value = body.get(field, False)
+    if not isinstance(value, bool):
+        raise Refused(400, f"{field} must be true or false.")
+    return value
+
+
+def parse_request(body: object, new_post: bool) -> Approved:
+    """The checked request, or Refused."""
     if not isinstance(body, dict):
         raise Refused(400, "Body must be a JSON object.")
 
-    fields = {"channel_id", "text", "dry_run"} | (set() if new_post else {"message_id"})
+    fields = {"channel_id", "text", "dry_run"}
+    if not new_post:
+        fields |= {"message_id", "notify", "close", "approved_by"}
     unknown = body.keys() - fields
     if unknown:
         # A misspelt dry_run must not turn into a real post.
         raise Refused(400, f"Unknown fields: {sorted(unknown)!r}.")
 
-    channel_id, message_id = body.get("channel_id"), body.get("message_id")
-    if not isinstance(channel_id, str) or not _SNOWFLAKE.fullmatch(channel_id):
-        raise Refused(400, "channel_id must be a Discord ID, as a string.")
-    if message_id is not None and (
-        not isinstance(message_id, str) or not _SNOWFLAKE.fullmatch(message_id)
-    ):
-        raise Refused(400, "message_id must be a Discord ID, as a string.")
-
-    dry_run = body.get("dry_run", False)
-    if not isinstance(dry_run, bool):
-        raise Refused(400, "dry_run must be true or false.")
+    channel_id = _snowflake(body, "channel_id")
+    if channel_id is None:
+        raise Refused(400, "channel_id is required.")
+    approved_by = _snowflake(body, "approved_by")
+    if _flag(body, "close") != (approved_by is not None):
+        raise Refused(400, "close and approved_by go together.")
 
     text = body.get("text")
     content = team_reply(text) if isinstance(text, str) else ""
@@ -115,11 +151,33 @@ def parse_request(body: object, new_post: bool) -> tuple[int, int | None, str, b
     if _API_KEY.search(content.replace("\\", "")):
         raise Refused(400, "Text looks like it contains a DigiLab API key.")
 
-    return int(channel_id), int(message_id) if message_id else None, content, dry_run
+    return Approved(
+        channel_id=channel_id,
+        content=content,
+        dry_run=_flag(body, "dry_run"),
+        message_id=_snowflake(body, "message_id"),
+        notify=_flag(body, "notify"),
+        approved_by=approved_by,
+    )
 
 
 def _is_text_channel(channel, allowed: frozenset[int]) -> bool:
     return isinstance(channel, discord.TextChannel) and channel.id in allowed
+
+
+def _describe_close(thread: discord.Thread, request) -> dict:
+    """What a close would do, for the person approving it."""
+    return {
+        "tag": config.FORUM_CHANNELS[thread.parent_id]["label"],
+        "request": request["id"] if request else None,
+        "note": (
+            "The request is marked resolved on the site, which tells whoever filed it if they were "
+            "signed in."
+            if request else
+            "No site request is linked to this thread, so only the thread is closed. "
+            "If it came from the site's form, its request stays open there."
+        ),
+    }
 
 
 class Replies(commands.Cog):
@@ -199,16 +257,16 @@ class Replies(commands.Cog):
                 body = await request.json()
             except (ValueError, LookupError, RecursionError):  # bad JSON, charset or nesting
                 raise Refused(400, "Body must be valid JSON.") from None
-            channel_id, message_id, content, dry_run = parse_request(body, new_post)
+            wanted = parse_request(body, new_post)
             async with self._lock:
                 if not self.bot.is_ready():
                     raise Refused(503, "The bot is still connecting to Discord.")
                 self._check_rate()
-                channel = await self._get_channel(channel_id)
+                channel = await self._get_channel(wanted.channel_id)
                 if new_post:
-                    result = await self._post(channel, content, dry_run)
+                    result = await self._post(channel, wanted)
                 else:
-                    result = await self._reply(channel, message_id, content, dry_run)
+                    result = await self._reply(channel, wanted)
         except Refused as refusal:
             log.warning("Approved text refused: %s", refusal.reason)
             return web.json_response({"error": refusal.reason}, status=refusal.status)
@@ -220,9 +278,7 @@ class Replies(commands.Cog):
             )
         return web.json_response(result)
 
-    async def _reply(
-        self, channel, message_id: int | None, content: str, dry_run: bool
-    ) -> dict:
+    async def _reply(self, channel, wanted: Approved) -> dict:
         is_thread = isinstance(channel, discord.Thread)
         if is_thread:
             allowed = channel.parent_id in config.FORUM_CHANNELS
@@ -232,24 +288,130 @@ class Replies(commands.Cog):
             raise Refused(403, "Replies are not allowed there.")
         if is_thread and channel.locked:
             raise Refused(409, "That thread is locked.")
-        if message_id is None and not is_thread:
+        if wanted.message_id is None and not is_thread:
             raise Refused(400, "message_id is required outside a forum thread.")
+        if wanted.approved_by and not is_thread:
+            raise Refused(400, "Only a forum thread can be closed.")
 
-        target = None
-        if message_id is not None:
-            try:
-                target = await channel.fetch_message(message_id)
-            except discord.NotFound:
+        # A forum thread's first post has the thread's own ID.
+        target_id = wanted.message_id or channel.id
+        try:
+            target = await channel.fetch_message(target_id)
+        except discord.NotFound:
+            if wanted.message_id:
                 raise Refused(404, "No such message in that channel.") from None
+            target = None  # the first post was deleted; the thread can still be answered
 
-        await self._refuse_duplicate(channel, content, message_id)
-        return await self._send(channel, content, dry_run, "Approved reply", target)
+        if target and target.is_system():
+            raise Refused(409, "Discord does not allow replies to that kind of message.")
 
-    async def _post(self, channel, content: str, dry_run: bool) -> dict:
+        already = await self._find_duplicate(channel, wanted.content, target_id)
+        if already and not wanted.approved_by:
+            raise Refused(409, f"Already posted: {already.jump_url}")
+
+        person = None
+        if wanted.notify and not already:
+            person = await self._person_to_notify(channel.guild, target)
+        request = None
+        if wanted.approved_by:
+            request = await self._check_close(channel, wanted.approved_by)
+
+        if already:
+            result = {"posted": False, "already_posted": already.jump_url}
+        else:
+            result = await self._send(channel, wanted, "Approved reply", target, person)
+        if wanted.dry_run:
+            return result | {
+                "dry_run": True,
+                "channel": channel.name,
+                "replies_to": target.jump_url if target else None,
+                "would_notify": f"{person.display_name} (@{person.name}, {person.id})" if person else None,
+                "would_close": _describe_close(channel, request) if wanted.approved_by else None,
+            }
+        if wanted.approved_by:
+            problem = await self._close(channel, request, wanted.approved_by)
+            result |= {"closed": problem is None, "close_problem": problem}
+        return result
+
+    async def _person_to_notify(self, guild, target: discord.Message | None) -> discord.Member:
+        """The author of the message being answered, if a reply can reach them."""
+        if target is None:
+            raise Refused(409, "The first post was deleted, so there is nobody to notify.")
+        if target.webhook_id or target.author.bot:
+            raise Refused(
+                409,
+                "That message was posted by a form or a bot, so a reply notifies nobody. Answer a "
+                "message the person wrote, or send it without notify.",
+            )
+        member = guild.get_member(target.author.id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(target.author.id)
+            except discord.NotFound:
+                raise Refused(409, "That person has left the server. Send it without notify.") from None
+        return member
+
+    async def _check_close(self, thread: discord.Thread, approved_by: int) -> asyncpg.Record | None:
+        """The thread's linked request, None if it has none, or Refused."""
+        try:
+            approvers = await db.get_super_admin_discord_ids(self.bot.pool)
+            request = await db.get_request_by_thread(self.bot.pool, str(thread.id))
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as exc:
+            log.exception("Database lookup failed for an approved close")
+            raise Refused(
+                503, f"Nothing was posted or closed, the database failed: {type(exc).__name__}"
+            ) from None
+        if str(approved_by) not in approvers:
+            raise Refused(403, "approved_by is not a super admin.")
+
+        forum_config = config.FORUM_CHANNELS[thread.parent_id]
+        if request:
+            if request["status"] in db.TERMINAL_STATUSES:
+                raise Refused(
+                    409, f"Request #{request['id']} is already {request['status']}. Send it without close."
+                )
+        # A pending request under a resolve tag is a half-finished close, worth finishing.
+        done = {forum_config.get("reject_tag")} | (set() if request else {forum_config["resolve_tag"]})
+        if done & {t.id for t in thread.applied_tags}:
+            raise Refused(409, "That thread is already closed. Send it without close.")
+        return request
+
+    async def _close(self, thread: discord.Thread, request, approved_by: int) -> str | None:
+        """Close the thread. Returns what went wrong, or None.
+
+        Never raises: the reply is already up, and an error status would read as
+        though it were not.
+        """
+        try:
+            if thread.archived:
+                # An archived thread takes no tags or reactions.
+                await thread.edit(archived=False)
+            problem = await resolve_thread(
+                self.bot, thread, config.FORUM_CHANNELS[thread.parent_id], request, approved_by,
+                closed_by="the DigiLab team",
+                logged_by=f"the DigiLab team, approved by <@{approved_by}>",
+            )
+        except Exception as exc:
+            log.exception("Approved close failed for thread %s", thread.id)
+            problem = f"May be partly closed, check the thread: {describe_exception(exc)}"
+        if problem:
+            await log_to_discord(f"⚠️ **Approved close** in {thread.mention}: {problem}")
+            return problem
+
+        # Only for looks, and the first post may be gone: the thread is closed either way.
+        try:
+            await thread.get_partial_message(thread.id).add_reaction("\u2705")
+        except DISCORD_ERRORS:
+            log.warning("Closed thread %s without a check mark", thread.id, exc_info=True)
+        return None
+
+    async def _post(self, channel, wanted: Approved) -> dict:
         if not _is_text_channel(channel, config.POST_CHANNELS):
             raise Refused(403, "New posts are not allowed there.")
 
-        await self._refuse_duplicate(channel, content)
+        already = await self._find_duplicate(channel, wanted.content)
+        if already:
+            raise Refused(409, f"Already posted: {already.jump_url}")
         # Read from Discord rather than remembered, so a restart does not reset it.
         since = discord.utils.utcnow() - POST_INTERVAL
         async for message in channel.history(limit=None, after=since):
@@ -260,9 +422,12 @@ class Replies(commands.Cog):
             ):
                 raise Refused(409, f"Already posted there in the last 24 hours: {message.jump_url}")
 
-        return await self._send(channel, content, dry_run, "Approved post")
+        return await self._send(channel, wanted, "Approved post")
 
-    async def _refuse_duplicate(self, channel, content: str, message_id: int | None = None) -> None:
+    async def _find_duplicate(
+        self, channel, content: str, target_id: int | None = None
+    ) -> discord.Message | None:
+        """Our own recent copy of this text, if there is one."""
         # is_ready() stays True through a full reconnect, while the server is not cached.
         me = channel.guild.me
         if me is None:
@@ -278,20 +443,28 @@ class Replies(commands.Cog):
                 continue
             # The same answer to a different question is fine.
             answered = message.reference.message_id if message.reference else None
-            if message_id is None or answered == message_id:
-                raise Refused(409, f"Already posted: {message.jump_url}")
+            # Our older thread replies name no message; they answered the first post.
+            if target_id is None or (answered or channel.id) == target_id:
+                return message
+        return None
 
     async def _send(
-        self, channel, content: str, dry_run: bool, label: str, target: discord.Message | None = None
+        self,
+        channel,
+        wanted: Approved,
+        label: str,
+        target: discord.Message | None = None,
+        person: discord.Member | None = None,
     ) -> dict:
-        if dry_run:
-            return {"posted": False, "dry_run": True, "channel": channel.name, "content": content}
+        if wanted.dry_run:
+            return {"posted": False, "dry_run": True, "channel": channel.name, "content": wanted.content}
 
         try:
             sent = await channel.send(
-                content,
+                wanted.content,
                 reference=target,
-                mention_author=False,
+                # The one ping there is: the author of the message being answered.
+                mention_author=person is not None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except DISCORD_ERRORS as exc:
@@ -302,7 +475,8 @@ class Replies(commands.Cog):
             )
             raise
         log.info("%s: %s", label, sent.jump_url)
-        await log_to_discord(f"💬 **{label}** posted in {channel.mention}: {sent.jump_url}")
+        notified = f", notifying {person.mention}" if person else ""
+        await log_to_discord(f"💬 **{label}** posted in {channel.mention}{notified}: {sent.jump_url}")
         return {"posted": True, "message_id": str(sent.id), "url": sent.jump_url}
 
     def _check_rate(self) -> None:
