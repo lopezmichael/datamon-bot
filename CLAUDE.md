@@ -16,7 +16,7 @@ python bot.py
 
 Requires **Python 3.13+** — `requirements.txt` pins `audioop-lts` (discord.py needs the `audioop` module 3.13 removed), whose `Requires-Python` is `>=3.13`, so `pip install` fails on 3.12. The docs said 3.12+ until 2026-08-24 and were wrong. Nothing pins the interpreter for deploy — nixpacks picks it — so CI tests 3.13 and 3.14 to bracket the range.
 
-Env vars are required (the bot fails fast on missing values) except `DISCORD_GAME_ROLE_*`, `REPLY_API_KEY`, `DISCORD_REPLY_CHANNELS` and `PORT`.
+Env vars are required (the bot fails fast on missing values) except `DISCORD_GAME_ROLE_*`, `REPLY_API_KEY`, `DISCORD_REPLY_CHANNELS`, `DISCORD_POST_CHANNELS` and `PORT`.
 
 ## Project Structure
 
@@ -37,7 +37,7 @@ cogs/
   archiver.py       # 1-hr loop: archives stale resolved threads
   nudge.py          # 24-hr loop: nudges stale unresolved threads (3 days)
   digest.py         # Weekly scene health digest (Mondays 09:00 UTC)
-  replies.py        # Optional HTTP endpoint: posts replies a person approved
+  replies.py        # Optional HTTP endpoint: posts replies and updates a person approved
 ```
 
 ## Key Conventions
@@ -81,11 +81,13 @@ cogs/
 - Tier roles stay one flat namespace across games (role_sync grants the strongest role held
   in ANY game), so treat the Discord badge as cosmetic for authorization. `game_admin_roles`
   decides who may resolve what, per game — see `db.get_admin_access_for_user`
-- **Approved replies (`cogs/replies.py`) are the bot's only inbound surface**: `POST /replies`
-  with a bearer key, off without `REPLY_API_KEY`. The bot cannot verify that a person approved
-  the text, so the key's reach stays narrow: the forums plus `DISCORD_REPLY_CHANNELS`, no
-  mentions, no DigiLab API keys in the text, a rate limit, a #bot-log line per post. Nothing in
-  that cog may raise out of `cog_load`, which would stop the whole bot from booting
+- **Approved replies and posts (`cogs/replies.py`) are the bot's only inbound surface**:
+  `POST /replies` and `POST /posts` with a bearer key, off without `REPLY_API_KEY`. The bot
+  cannot verify that a person approved the text, so the key's reach stays narrow: replies in the
+  forums plus `DISCORD_REPLY_CHANNELS`, new posts only in `DISCORD_POST_CHANNELS` (one per
+  channel per 24 hours), no mentions, no DigiLab API keys in the text, a rate limit, a #bot-log
+  line per post. Nothing in that cog may raise out of `cog_load`, which would stop the whole bot
+  from booting
 - `messages.TEAM_REPLY_FOOTER` is load-bearing: nudge.py reads it to count an approved reply as
   activity while still ignoring the bot's automatic posts
 - Logging goes to stdout via Python `logging` module; Railway captures stdout (short retention, ~1 week). Anything you'd need for a postmortem has to reach `#bot-log`, not just stdout
