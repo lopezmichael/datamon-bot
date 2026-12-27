@@ -188,7 +188,7 @@ logging.basicConfig(
 
 
 # ---------------------------------------------------------------------------
-# Approved replies (cogs/replies.py). OPTIONAL: no key means the feature is off.
+# Approved replies and posts (cogs/replies.py). OPTIONAL: no key means the feature is off.
 # ---------------------------------------------------------------------------
 #
 # A bad value here is logged and narrows the feature; it never stops the boot.
@@ -197,21 +197,22 @@ logging.basicConfig(
 REPLY_API_KEY: str = os.getenv("REPLY_API_KEY", "").strip()
 
 
-def _reply_text_channels() -> frozenset[int]:
-    """Text channels that accept approved replies, besides the forums."""
+def _channel_list(name: str) -> frozenset[int]:
+    """The comma-separated channel IDs in an optional env var."""
     channels: set[int] = set()
-    for part in os.getenv("DISCORD_REPLY_CHANNELS", "").split(","):
+    for part in os.getenv(name, "").split(","):
         part = part.strip()
         if part.isascii() and part.isdigit():
             channels.add(int(part))
         elif part:
-            logging.getLogger(__name__).error(
-                "DISCORD_REPLY_CHANNELS: ignoring %r, not a channel ID", part
-            )
+            logging.getLogger(__name__).error("%s: ignoring %r, not a channel ID", name, part)
     return frozenset(channels)
 
 
-REPLY_TEXT_CHANNELS: frozenset[int] = _reply_text_channels()
+# Text channels that accept approved replies, besides the forums.
+REPLY_TEXT_CHANNELS: frozenset[int] = _channel_list("DISCORD_REPLY_CHANNELS")
+# Text channels where the bot may start a new approved post.
+POST_CHANNELS: frozenset[int] = _channel_list("DISCORD_POST_CHANNELS")
 
 # Railway injects PORT once the service has a public domain.
 _port = os.getenv("PORT", "").strip()

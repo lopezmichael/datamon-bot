@@ -40,6 +40,7 @@ python bot.py
 - **Stale Nudges** (daily) — Reminds super admins about unresolved threads in `#bug-reports` and `#scene-requests` with no activity for 3+ days.
 - **Scene Health Digest** (weekly, Mondays 09:00 UTC) — Posts to `#admin-digest` (via webhook) naming each scene only in the week it crosses a threshold — 30 and 90 days on a game with no tournaments, 60 days since its last tournament, 14 days with no admin — plus stores closed that week (from the web app's audit log). Everything else is a one-line Standing count linking to the admin Scenes page. Each line tags that scene's admins (scene → regional → super admins). Skips the post when nothing is new.
 - **Approved Replies** (optional) — `POST /replies` with a bearer key posts a reply a person has approved, in a thread of the three forums or in answer to a message in a channel listed in `DISCORD_REPLY_CHANNELS`. Every reply ends with "From the DigiLab team", pings nobody, is logged to `#bot-log`, and restarts the stale-nudge clock. Off unless `REPLY_API_KEY` is set; see `cogs/replies.py` for the request format.
+- **Approved Posts** (optional) — `POST /posts`, same key, starts a new message in a channel listed in `DISCORD_POST_CHANNELS` (game updates, say). Same footer, no pings, same `#bot-log` line; one per channel per 24 hours.
 - **Startup Config Check** — On boot, verifies every forum channel ID resolves to a real forum and every configured tag ID exists in that forum. Mismatches are logged and posted to `#bot-log`; the bot keeps running. Without it a wrong tag ID fails silently forever (threads never archive, nudges never stop). A healthy boot logs `Forum config OK — 3 channels, all tag IDs present`.
 - **Connection Resilience** — Neon drops connections that have sat idle, and the socket goes half-open: the pool believes the connection is fine and hands it out, so only the next query discovers it is dead. Every query helper retries on that, and `command_timeout` bounds the case where a connection is blackholed rather than reset (no error is ever raised there, so retrying alone cannot help).
 - **Loop Failure Alerts** — Each background loop reports to `#bot-log` through a shared alerter. It waits for N *consecutive* failures before speaking (2 for the 5-minute loops, 1 for hourly and slower), names the actual exception rather than saying "check the logs", and posts a ✅ when the loop recovers. The threshold is what stops a flapping dependency from re-alerting every cycle.
@@ -75,7 +76,7 @@ cogs/
   archiver.py       Auto-archive stale threads
   nudge.py          Stale thread nudges (3-day threshold)
   digest.py         Weekly scene health digest
-  replies.py        Optional endpoint for approved replies
+  replies.py        Optional endpoint for approved replies and posts
 ```
 
 ## Deployment
@@ -102,7 +103,8 @@ Environment variables are managed in the Railway dashboard (Variables tab), mirr
 To turn on approved replies: set `REPLY_API_KEY` and `DISCORD_REPLY_CHANNELS`, let it deploy, then
 generate a domain (service Settings → Networking) and check its target port matches the port in the
 "Approved replies listening" log line. Use the generated HTTP domain, never a TCP Proxy, and set no
-healthcheck path (there is no GET route). To turn the feature off, delete `REPLY_API_KEY`.
+healthcheck path (there is no GET route). To also allow new posts, set
+`DISCORD_POST_CHANNELS`. To turn it all off, delete `REPLY_API_KEY`.
 
 ## Forum Channel Mapping
 
