@@ -1,4 +1,4 @@
-"""Approved replies: who may post, where, what is refused, and the reminder clock.
+"""Approved replies and posts: who may post, where, what is refused, and the reminder clock.
 
 No Discord and no DB. The endpoint is exercised over real HTTP on localhost
 against fake channels, so the auth and body handling under test are the ones that
@@ -31,7 +31,7 @@ class _Config(types.ModuleType):
 
 
 KEY = "k" * 40
-FORUM, OTHER_FORUM, API, GENERAL = (10**17 + n for n in range(1, 5))
+FORUM, OTHER_FORUM, API, GENERAL, CHAT = (10**17 + n for n in range(1, 6))
 THREAD, STRAY_THREAD, QUESTION, QUESTION_2, ME = (10**17 + n for n in range(11, 16))
 
 config = _Config("config")
@@ -39,6 +39,7 @@ sys.modules["config"] = config
 config.GUILD_ID = 1
 config.FORUM_CHANNELS = {FORUM: {}}
 config.REPLY_TEXT_CHANNELS = frozenset({API})
+config.POST_CHANNELS = frozenset({CHAT})
 config.REPLY_API_KEY = KEY
 config.REPLY_PORT = 0
 
@@ -84,13 +85,20 @@ class _Channel:
         self.messages = list(history)  # newest first, as Discord returns them
         self.sent: list[tuple[str, dict]] = []
         self.send_error: Exception | None = None
+        self.guild = types.SimpleNamespace(me=object())
+        self.can_read = True
         return self
 
     mention = "<#1>"
 
-    async def history(self, limit: int):
+    def permissions_for(self, member) -> discord.Permissions:
+        assert member is self.guild.me
+        return discord.Permissions(read_message_history=self.can_read)
+
+    async def history(self, limit: int | None, after=None):
         for message in self.messages[:limit]:
-            yield message
+            if after is None or message.created_at > after:
+                yield message
 
     async def fetch_message(self, message_id: int):
         if message_id not in (QUESTION, QUESTION_2):
@@ -141,7 +149,8 @@ class _Bot:
         raise discord.NotFound(_Resp(), "gone")
 
 
-def _post(bot, *bodies, key=KEY, raw=None, together=False, before_each=None, content_type=None):
+def _post(bot, *bodies, key=KEY, raw=None, together=False, before_each=None, content_type=None,
+          route="/replies"):
     """POST each body to one server; returns [(status, json)]."""
     async def go():
         LOGGED.clear()
@@ -156,7 +165,7 @@ def _post(bot, *bodies, key=KEY, raw=None, together=False, before_each=None, con
                 if before_each:
                     before_each(cog)
                 kwargs = {"data": raw} if raw is not None else {"json": body}
-                resp = await client.post("/replies", headers=headers, **kwargs)
+                resp = await client.post(route, headers=headers, **kwargs)
                 return resp.status, await resp.json()
 
             if together:
@@ -181,6 +190,7 @@ def test_posts_in_a_forum_thread_with_footer_and_no_pings() -> None:
     assert content == f"Hi @everyone, fixed.\n\n{TEAM_REPLY_FOOTER}"
     assert options["allowed_mentions"].to_dict() == {"parse": []}
     assert len(LOGGED) == 1 and "https://discord.test/jump" in LOGGED[0]
+    assert "Approved reply" in LOGGED[0]
 
 
 def test_text_channel_reply_answers_a_message_without_pinging() -> None:
@@ -201,6 +211,95 @@ def test_dry_run_checks_and_posts_nothing() -> None:
     thread = _Thread()
     [(status, data)] = _post(_Bot(thread), _body(dry_run=True))
     assert status == 200 and data["posted"] is False and not thread.sent and not LOGGED
+
+
+# -- new posts -------------------------------------------------------------
+
+def test_a_new_post_goes_out_with_footer_and_no_pings() -> None:
+    chat = _Text(CHAT)
+    [(status, data)] = _post(_Bot(chat), _body(CHAT, "New set @everyone"), route="/posts")
+    assert (status, data["posted"]) == (200, True), data
+    [(content, options)] = chat.sent
+    assert content == f"New set @everyone\n\n{TEAM_REPLY_FOOTER}"
+    assert options["allowed_mentions"].to_dict() == {"parse": []} and options["reference"] is None
+    assert len(LOGGED) == 1 and "Approved post" in LOGGED[0]
+
+
+def test_replies_and_posts_have_separate_channel_lists() -> None:
+    chat, api, thread, general = _Text(CHAT), _Text(API), _Thread(), _Text(GENERAL)
+    bot = _Bot(chat, api, thread, general)
+    posts = _post(bot, _body(API), _body(THREAD), _body(GENERAL), route="/posts")
+    assert [s for s, _ in posts] == [403, 403, 403]
+    [(status, _)] = _post(bot, _body(CHAT, message_id=str(QUESTION)))
+    assert status == 403
+    assert not (chat.sent or api.sent or thread.sent or general.sent)
+
+
+def test_a_new_post_cannot_name_a_message() -> None:
+    chat = _Text(CHAT)
+    [(status, _)] = _post(_Bot(chat), _body(CHAT, message_id=str(QUESTION)), route="/posts")
+    assert status == 400 and not chat.sent
+
+
+def _post_after(*history) -> int:
+    chat = _Text(CHAT)
+    chat.messages = list(history)
+    return _post(_Bot(chat), _body(CHAT, "Fresh news"), route="/posts")[0][0]
+
+
+def test_one_new_post_per_channel_per_day() -> None:
+    chatter = [_Message(99, "hello")] * 150
+    hour = timedelta(hours=1)
+    assert _post_after(*chatter, _Message(ME, team_reply("Earlier news"), 23 * hour)) == 409
+    assert _post_after(_Message(ME, team_reply("Earlier news"), 25 * hour)) == 200
+    # None of these is a new post of ours.
+    assert _post_after(_Message(ME, team_reply("An answer"), hour, answers=QUESTION)) == 200
+    assert _post_after(_Message(ME, "automatic", hour)) == 200
+    assert _post_after(_Message(99, team_reply("Imitation"), hour)) == 200
+
+
+def test_an_old_post_is_not_repeated() -> None:
+    assert _post_after(_Message(ME, team_reply("Fresh news"), timedelta(days=2))) == 409
+
+
+def test_unreadable_history_is_refused_not_read_as_empty() -> None:
+    chat, thread = _Text(CHAT), _Thread()
+    chat.can_read = thread.can_read = False
+    assert _post(_Bot(chat), _body(CHAT), route="/posts")[0][0] == 403
+    assert _post(_Bot(thread), _body())[0][0] == 403
+    assert not chat.sent and not thread.sent
+
+
+def test_an_uncached_server_is_refused_until_the_bot_is_back() -> None:
+    chat, thread = _Text(CHAT), _Thread()
+    chat.guild.me = thread.guild.me = None
+    assert _post(_Bot(chat), _body(CHAT), route="/posts")[0][0] == 503
+    assert _post(_Bot(thread), _body())[0][0] == 503
+    assert not chat.sent and not thread.sent
+
+
+def test_a_listed_id_that_is_not_a_text_channel_is_refused() -> None:
+    assert _post(_Bot(_Thread(CHAT)), _body(CHAT), route="/posts")[0][0] == 403
+
+
+def test_posts_share_the_readiness_rate_and_failure_handling() -> None:
+    assert _post(_Bot(_Text(CHAT), ready=False), _body(CHAT), route="/posts")[0][0] == 503
+
+    bodies = [_body(CHAT, dry_run=True)] * (replies.RATE_LIMIT_REQUESTS + 1)
+    assert _post(_Bot(_Text(CHAT)), *bodies, route="/posts")[-1][0] == 429
+
+    chat = _Text(CHAT)
+    chat.send_error = TimeoutError()
+    assert _post(_Bot(chat), _body(CHAT), route="/posts")[0][0] == 502
+    assert len(LOGGED) == 1 and "Approved post** may not have posted" in LOGGED[0]
+
+
+def test_a_dry_run_post_and_a_bad_key_post_nothing() -> None:
+    chat = _Text(CHAT)
+    [(status, data)] = _post(_Bot(chat), _body(CHAT, dry_run=True), route="/posts")
+    assert status == 200 and data["posted"] is False
+    assert _post(_Bot(chat), _body(CHAT), key="wrong", route="/posts")[0][0] == 401
+    assert not chat.sent and not LOGGED
 
 
 # -- refusals --------------------------------------------------------------

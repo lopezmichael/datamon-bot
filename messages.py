@@ -194,10 +194,10 @@ def manual_thread_message(
 
 
 # ---------------------------------------------------------------------------
-# Approved replies (written by a person, posted by the bot; see cogs/replies.py)
+# Approved replies and posts (written by a person, posted by the bot; see cogs/replies.py)
 # ---------------------------------------------------------------------------
 
-# Ends every approved reply. It tells readers who is talking, and it is also how
+# Ends every approved reply and post. It tells readers who is talking, and it is also how
 # `cogs/nudge.py` tells a real answer from the bot's own automatic posts, so
 # rewording it makes replies already posted under the old wording stop counting
 # as activity.
@@ -211,7 +211,7 @@ def team_reply(text: str) -> str:
 
 
 def is_team_reply(content: str) -> bool:
-    """Whether one of the bot's OWN messages is an approved reply.
+    """Whether one of the bot's OWN messages is an approved reply or post.
 
     Check the author first: anyone can type the footer.
     """
