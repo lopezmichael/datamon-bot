@@ -59,7 +59,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Compile (syntax)
-        run: python -m compileall -q bot.py config.py db.py games.py messages.py utils.py cogs scripts tests
+        run: python -m compileall -q bot.py config.py db.py games.py messages.py resolve.py utils.py cogs scripts tests
 
       - name: Imports (every module, the way boot loads them)
         # Inert dummies for all 28 vars config.py fail-fasts on. Values are never

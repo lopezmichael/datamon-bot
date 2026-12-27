@@ -53,9 +53,9 @@ TAG_ON_HOLD: int = _require_int("DISCORD_TAG_ON_HOLD")
 #
 # `reject_tag` is the channel's distinct "won't do" completion tag, mirroring
 # `CHANNEL_ENV` in digilab-web `src/lib/discord.ts`: a rejection applies
-# `reject_tag ?? resolve_tag`. Only #bug-reports has one there (Won't Fix);
-# #feature-requests is absent from the web map entirely (the app does not thread
-# to it yet), so nothing to mirror. No new env vars — every ID already exists.
+# `reject_tag ?? resolve_tag`. Only #bug-reports has one there (Won't Fix).
+# #feature-requests is absent from the web map (the app does not thread to it yet);
+# its Not Planned is listed so an approved close cannot override that decision.
 FORUM_CHANNELS: dict[int, dict] = {
     CHANNEL_SCENE_REQUESTS: {
         "resolve_tag": TAG_ONBOARDED,
@@ -74,6 +74,7 @@ FORUM_CHANNELS: dict[int, dict] = {
     },
     CHANNEL_FEATURE_REQUESTS: {
         "resolve_tag": TAG_SHIPPED,
+        "reject_tag": TAG_NOT_PLANNED,
         "new_tag": TAG_NEW_FEATURE_REQUESTS,
         "initial_tags": [TAG_NEW_FEATURE_REQUESTS, TAG_PLANNED_FEATURE_REQUESTS],
         "label": "Shipped",

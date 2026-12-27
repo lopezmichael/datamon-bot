@@ -1,15 +1,11 @@
 """React-to-resolve handler for forum threads."""
 
-import logging
-
 import discord
 from discord.ext import commands
 
 import config
 import db
-from utils import apply_resolve_tag, log_to_discord
-
-log = logging.getLogger(__name__)
+from resolve import resolve_thread
 
 
 class Reactions(commands.Cog):
@@ -117,32 +113,9 @@ class Reactions(commands.Cog):
                 pass
             return
 
-        # Resolve in DB
-        resolved = await db.resolve_request(
-            self.bot.pool, str(channel.id), str(member.id)
+        await resolve_thread(
+            self.bot, channel, forum_config, request, member.id, member.mention
         )
-        if not resolved:
-            return
-
-        # Add resolve tag + post confirmation
-        label = forum_config["label"]
-
-        await apply_resolve_tag(channel, guild, forum_config)
-
-        game_label = self.bot.games.label(request["game_id"], default="")
-        scope = f" \u2014 {game_label}" if game_label else ""
-        try:
-            await channel.send(f"\u2705 **{label}**{scope} by {member.mention}")
-        except discord.Forbidden:
-            pass
-
-        # Log to #bot-log
-        scene_info = f" in scene #{request['scene_id']}" if request["scene_id"] else ""
-        await log_to_discord(
-            f"Request #{request['id']} **{label.lower()}** by {member.mention}"
-            f"{scene_info} ({self.bot.games.label(request['game_id'])})"
-        )
-        log.info("Request #%d resolved by %s", request["id"], member)
 
     async def _resolve_manual_thread(
         self,
@@ -172,23 +145,11 @@ class Reactions(commands.Cog):
             return
 
         # Check if already tagged as resolved
-        label = forum_config["label"]
         existing_tag_ids = {t.id for t in channel.applied_tags} if channel.applied_tags else set()
         if forum_config["resolve_tag"] in existing_tag_ids:
             return
 
-        # Add resolve tag + post confirmation
-        await apply_resolve_tag(channel, guild, forum_config)
-
-        try:
-            await channel.send(f"\u2705 **{label}** by {member.mention}")
-        except discord.Forbidden:
-            pass
-
-        await log_to_discord(
-            f"Manual thread **{label.lower()}** by {member.mention} in {channel.mention}"
-        )
-        log.info("Manual thread %s resolved by %s", channel.id, member)
+        await resolve_thread(self.bot, channel, forum_config, None, member.id, member.mention)
 
     async def _get_member(self, guild: discord.Guild, user_id: int):
         member = guild.get_member(user_id)
